@@ -11,13 +11,14 @@ from fastapi.responses import JSONResponse
 from pyhanko.keys.pemder import load_certs_from_pemder
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.sign.validation import async_validate_pdf_signature
+from pyhanko.sign.validation.settings import KeyUsageConstraints
 from pyhanko_certvalidator import ValidationContext
 
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("unilab_validacao_assinatura")
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.4.0"
 
 app = FastAPI(
     title="UNILAB - Validação de Assinatura Digital",
@@ -52,6 +53,10 @@ TRUSTED_ROOT_FILE_NAMES = {
     "icp-brasilv12.crt",
     "icp-brasilv13.crt",
 }
+
+# Official Gov.br root from the Governo Digital published certificate bundle.
+GOVBR_ROOT_SHA256 = "163bd003bc0df2beab88174b6d5b450b6e1dc973a64b2dc2a33218544f49ef4e"
+GOVBR_ROOT_FILE = "govbr-root-v1.pem"
 
 EXCLUDED_CERT_DIR_NAMES = {
     ".git",
@@ -251,7 +256,7 @@ def certificado_eh_ca_(cert) -> bool:
 
 
 def arquivo_eh_raiz_confiavel_(caminho: Path) -> bool:
-    return caminho.name.lower() in TRUSTED_ROOT_FILE_NAMES
+    return caminho.name.lower() in TRUSTED_ROOT_FILE_NAMES or caminho.name.lower() == GOVBR_ROOT_FILE
 
 
 def classificar_certificado_(cert, caminho: Path) -> Tuple[str, str]:
@@ -259,6 +264,10 @@ def classificar_certificado_(cert, caminho: Path) -> Tuple[str, str]:
     eh_ca = certificado_eh_ca_(cert)
 
     if eh_autoassinado:
+        if caminho.name.lower() == GOVBR_ROOT_FILE:
+            if eh_ca and cert.sha256.hex() == GOVBR_ROOT_SHA256:
+                return "trust_root", "Raiz oficial Gov.br com impressao digital SHA-256 conferida."
+            return "ignored_untrusted_root", "Raiz Gov.br com impressao digital divergente."
         if arquivo_eh_raiz_confiavel_(caminho):
             return "trust_root", "Certificado autoassinado incluído na lista de raízes confiáveis ICP-Brasil."
         return "ignored_untrusted_root", "Certificado autoassinado fora da lista de raízes confiáveis permitidas."
@@ -364,7 +373,7 @@ def carregar_material_confianca_() -> Dict[str, Any]:
         "certs_dir": caminho_relativo_(CERTS_DIR),
         "scanned_dirs": [caminho_relativo_(d) for d in diretorios],
         "excluded_dir_names": sorted(EXCLUDED_CERT_DIR_NAMES),
-        "trusted_root_file_allowlist": sorted(TRUSTED_ROOT_FILE_NAMES),
+        "trusted_root_file_allowlist": sorted(TRUSTED_ROOT_FILE_NAMES | {GOVBR_ROOT_FILE}),
         "certificate_files": [caminho_relativo_(p) for p in certificate_paths],
         "trust_root_files": arquivos_por_tipo_(material, "trust_root"),
         "intermediate_files": arquivos_por_tipo_(material, "intermediate"),
@@ -448,6 +457,26 @@ def mensagem_assinatura_(integro: bool, cadeia_confiavel: bool, contexto_configu
     return "Assinatura íntegra, mas a cadeia do certificado não foi reconhecida como confiável."
 
 
+def classificar_validacao_(resultado, material):
+    intact = bool(resultado.intact)
+    crypto_valid = bool(resultado.valid)
+    path = resultado.validation_path
+    trusted = bool(path is not None and resultado.trust_problem_indic is None)
+    root = path.first if path is not None else None
+    fingerprint = root.sha256.hex() if root is not None else None
+    infrastructure = None
+    if trusted and fingerprint:
+        if fingerprint == GOVBR_ROOT_SHA256:
+            infrastructure = "govbr"
+        elif any(c.sha256.hex() == fingerprint for c in material["trust_roots"]):
+            infrastructure = "icp_brasil"
+    if not intact or not crypto_valid or resultado.revoked or resultado.docmdp_ok is False:
+        return "invalid", intact, trusted, infrastructure, "Falha de integridade, assinatura criptográfica, revogação ou alteração não permitida."
+    if trusted and infrastructure and resultado.bottom_line:
+        return "valid", intact, trusted, infrastructure, "Assinatura íntegra e cadeia oficial reconhecida. Verificação conforme a configuração do serviço."
+    return "inconclusive", intact, trusted, infrastructure, "Assinatura identificada, mas a validação não pôde ser concluída. Confira os detalhes ou consulte o VALIDAR do ITI."
+
+
 def dados_validacao_(status_validacao) -> Dict[str, Any]:
     timestamp_validity = getattr(status_validacao, "timestamp_validity", None)
     revocation_details = getattr(status_validacao, "revocation_details", None)
@@ -523,6 +552,7 @@ async def validar_assinatura(
         if not assinaturas_embutidas:
             return {
                 "success": True,
+                "version": APP_VERSION,
                 "total_signatures": 0,
                 "signatures": [],
                 "message": "PDF sem assinatura digital incorporada.",
@@ -530,32 +560,52 @@ async def validar_assinatura(
             }
 
         assinaturas = []
-        contexto_configurado = vc is not None
-
         for sig in assinaturas_embutidas:
             nome_assinante = obter_nome_assinante_(sig)
             signer_cert = getattr(sig, "signer_cert", None)
 
             try:
+                if vc is None:
+                    raise RuntimeError("Contexto de confiança indisponível")
                 status_validacao = await async_validate_pdf_signature(
                     sig,
                     signer_validation_context=vc,
                     ts_validation_context=vc,
                 )
 
-                esta_integro = bool(getattr(status_validacao, "intact", False))
-                validation_path = getattr(status_validacao, "validation_path", None)
-                trust_problem = getattr(status_validacao, "trust_problem_indic", None)
-                cadeia_confiavel = bool(validation_path is not None and trust_problem is None)
-                status_geral_valido = bool(getattr(status_validacao, "valid", False))
-                status = "valid" if esta_integro and cadeia_confiavel and status_geral_valido else "invalid"
+                # Gov.br advanced certificates require digitalSignature, not
+                # necessarily nonRepudiation. Keep the ICP policy unchanged.
+                if (status_validacao.intact and status_validacao.valid
+                        and not status_validacao.trusted
+                        and not status_validacao.revoked
+                        and signer_cert is not None
+                        and "Governo Federal do Brasil" in str(signer_cert.issuer.native.get("common_name", ""))
+                        and not certificado_eh_ca_(signer_cert)):
+                    gov_roots = [c for c in material_confianca["trust_roots"] if c.sha256.hex() == GOVBR_ROOT_SHA256]
+                    if gov_roots and "digital_signature" in (signer_cert.key_usage_value.native if signer_cert.key_usage_value else set()):
+                        gov_context = ValidationContext(
+                            trust_roots=gov_roots,
+                            other_certs=material_confianca["intermediate_certs"],
+                            allow_fetching=ALLOW_FETCHING_CERTS,
+                            revocation_mode=REVOCATION_MODE,
+                        )
+                        gov_result = await async_validate_pdf_signature(
+                            sig, signer_validation_context=gov_context,
+                            ts_validation_context=vc,
+                            key_usage_settings=KeyUsageConstraints(key_usage={"digital_signature"}),
+                        )
+                        if gov_result.trusted and gov_result.validation_path.first.sha256.hex() == GOVBR_ROOT_SHA256:
+                            status_validacao = gov_result
+
+                status, esta_integro, cadeia_confiavel, infraestrutura, mensagem = classificar_validacao_(status_validacao, material_confianca)
 
                 assinaturas.append({
                     "signer_name": nome_assinante,
                     "integrity": esta_integro,
                     "trusted_chain": cadeia_confiavel,
                     "status": status,
-                    "message": mensagem_assinatura_(esta_integro, cadeia_confiavel, contexto_configurado),
+                    "message": mensagem,
+                    "infrastructure": infraestrutura,
                     "certificate": certificado_para_json_(signer_cert),
                     "validation": dados_validacao_(status_validacao),
                 })
@@ -564,9 +614,9 @@ async def validar_assinatura(
                 logger.warning("Falha ao validar assinatura de %s: %s", nome_assinante, exc)
                 assinaturas.append({
                     "signer_name": nome_assinante,
-                    "integrity": False,
-                    "trusted_chain": False,
-                    "status": "invalid",
+                    "integrity": None,
+                    "trusted_chain": None,
+                    "status": "inconclusive",
                     "message": "Falha ao validar esta assinatura.",
                     "certificate": certificado_para_json_(signer_cert),
                     "error": str(exc),
@@ -574,6 +624,7 @@ async def validar_assinatura(
 
         return {
             "success": True,
+            "version": APP_VERSION,
             "total_signatures": len(assinaturas),
             "signatures": assinaturas,
             "trust_configuration": resumo_confianca,

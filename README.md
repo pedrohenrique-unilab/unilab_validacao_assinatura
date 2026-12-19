@@ -15,7 +15,7 @@ Resposta esperada:
   "success": true,
   "status": "ok",
   "service": "unilab_validacao_assinatura",
-  "version": "1.3.3"
+  "version": "1.4.0"
 }
 ```
 
@@ -43,9 +43,14 @@ ICP-Brasilv10.crt
 ICP-Brasilv11.crt
 ICP-Brasilv12.crt
 ICP-Brasilv13.crt
+govbr-root-v1.pem
 ```
 
 Raízes antigas, expiradas ou revogadas podem continuar no repositório para referência, mas não entram no `ValidationContext` se não estiverem nessa lista.
+
+### Gov.br
+
+A cadeia oficial para assinaturas avançadas foi obtida a partir da [orientação do Governo Digital](https://www.gov.br/governodigital/pt-br/identidade/assinatura-eletronica/saiba-como-importar-os-certificados-do-gov-br-no-adobe-acrobat-reader). Os três certificados públicos estão em `certs/govbr/`. A raiz é aceita somente com SHA-256 `163bd003bc0df2beab88174b6d5b450b6e1dc973a64b2dc2a33218544f49ef4e`. As duas intermediárias não são âncoras de confiança. `infrastructure` identifica a cadeia efetivamente validada (`govbr` ou `icp_brasil`), e `inconclusive` distingue uma validação incompleta de falha confirmada. A revogação segue a configuração do serviço; o resultado não equivale a um relatório oficial do ITI.
 
 Resposta esperada:
 
